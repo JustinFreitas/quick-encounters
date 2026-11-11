@@ -1,6 +1,6 @@
 import {QuickEncounter, QE, Dialog3, BaseDialog} from './QuickEncounter.js';
 
-const mergeObject = foundry.utils?.mergeObject ?? globalThis.mergeObject;
+const mergeObject = (...args) => (globalThis.foundry?.utils?.mergeObject ?? globalThis.mergeObject)(...args);
 /*
 Extend the placeable Map Note - select the desired tokens and then tap the Quick Encounters button
 Extends the placeable Map Note - select the desired tokens and then tap the Quick Encounters button
@@ -92,11 +92,13 @@ const moreNoteIcons = {
     "Up" : "icons/svg/up.svg",
     "Wing" : "icons/svg/wing.svg"      
 }
-Object.assign(CONFIG.JournalEntry.noteIcons, moreNoteIcons);
+if (globalThis.CONFIG?.JournalEntry?.noteIcons) {
+    Object.assign(CONFIG.JournalEntry.noteIcons, moreNoteIcons);
+}
 
 
 
-export class EncounterNoteConfig extends (foundry.applications.sheets.NoteConfig ?? NoteConfig) {
+export class EncounterNoteConfig extends (globalThis.foundry?.applications?.sheets?.NoteConfig ?? globalThis.NoteConfig ?? class {}) {
     /** @override  */
     //WARNING: Do not add submitOnClose=true because that will create a submit loop
     static get defaultOptions() {
@@ -218,7 +220,7 @@ export class EncounterNote {
                 classes: classes,
                 position: position
             });
-            dialog.render(true);
+            dialog.render({ force: true });
             return Promise.resolve(dialog);
         }
         return new Promise(resolve => {
@@ -311,12 +313,10 @@ export class EncounterNote {
         if (!qeScene) {return null;}
         await qeScene.view();
         //bail out if the Map Note hasn't been placed after 2s
-        let timer = null;
-        for (let count=0; count<10; count++) {
-            timer = setTimeout(() => {},200);
+        for (let count = 0; count < 10; count++) {
             if (qeJournalEntry.sceneNote) {break;}
+            await new Promise(resolve => setTimeout(resolve, 200));
         }
-        clearTimeout(timer);
         return qeJournalEntry.sceneNote;
     }
 
@@ -438,81 +438,104 @@ export class EncounterNote {
     //1.1.5 Created to handle JE or JEPage for hook on dropCanvasData - recloned NotesLayer._onDropData()
     static async checkForQEAndCreateNote(journalEntry, data) {
         //Takes either a JournalEntry or JournalEntryPage that is being dropped onto the canvas
+        if (!journalEntry) {return null;}
         let journalEntryOrJEPage = journalEntry;
-        console.warn("Replaced Journal Entry drag-and-drop with QuickEncounter.EncounterNote handling");
+        const isPage = (typeof JournalEntryPage !== "undefined" && journalEntryOrJEPage instanceof JournalEntryPage)
+            || journalEntryOrJEPage?.documentName === "JournalEntryPage";
 
-        //JournalEntry: Check if this is from a Compendium and also for migration from pre-v10 Foundry
+        //JournalEntry / JournalEntryPage: Check if from a Compendium and import first if needed
         let quickEncounter;
-        if (journalEntryOrJEPage instanceof JournalEntry) {
-            if (journalEntryOrJEPage.compendium ) {
-                //If it's a Compendium JE, have to create one before dropping
+        if (!isPage) {
+            if (journalEntryOrJEPage.compendium || journalEntryOrJEPage.inCompendium) {
                 const journalData = game.journal.fromCompendium(journalEntryOrJEPage);
-                journalEntryOrJEPage = JournalEntry.implementation.create(journalData);
+                journalEntryOrJEPage = await JournalEntry.implementation.create(journalData);
             }
 
             quickEncounter = QuickEncounter.extractQuickEncounterFromJEOrEmbedded(journalEntryOrJEPage);
             //Pre-v10 QEs are dynamically moved onto JournalEntryPage0 so check for that
             if (!quickEncounter && QuickEncounter.isFoundryV10Plus) {
-                //1.0.4m We have to check at least the first JournalEntryPage (we know that we have dropped a Journal Entry)
                 const journalEntryPage0 = journalEntryOrJEPage.pages?.values().next().value;
                 quickEncounter = QuickEncounter.extractQuickEncounterFromJEOrEmbedded(journalEntryPage0);
             }
-        } else { //JournalEntryPage 
+        } else { //JournalEntryPage
+            const parentEntry = journalEntryOrJEPage.parent;
+            if (parentEntry?.compendium || parentEntry?.inCompendium) {
+                const originalPageId = journalEntryOrJEPage.id;
+                const originalPageName = journalEntryOrJEPage.name;
+                const journalData = game.journal.fromCompendium(parentEntry);
+                const createdEntry = await JournalEntry.implementation.create(journalData);
+                journalEntryOrJEPage = createdEntry.pages?.get(originalPageId)
+                    ?? createdEntry.pages?.getName?.(originalPageName)
+                    ?? createdEntry.pages?.values().next().value;
+            }
             quickEncounter = QuickEncounter.extractQuickEncounterFromJEOrEmbedded(journalEntryOrJEPage);
         }
 
-        //Get the world-transformed drop position - fortunately these have already been placed in (data.x,data.y) by Canvas._onDrop
-        const noteAnchor = {x: data?.x, y: data?.y}
+        //Get the world-transformed drop position - already placed in (data.x, data.y) by Canvas._onDrop
+        const noteAnchor = {x: data?.x, y: data?.y};
         if (quickEncounter) {
             //Confirmed this is a Quick Encounter
-            //If we're checking for Instant Encounters, then pop a dialog
             if (game.settings.get(QE.MODULE_NAME, "checkForInstantEncounter")) {
                 EncounterNote.checkForInstantEncounter(quickEncounter, noteAnchor);
             } else {
-                EncounterNote.create(quickEncounter, noteAnchor);
+                await EncounterNote.create(quickEncounter, noteAnchor);
             }
         } else {
-            //create a normal Journal Entry Note
-            const noteData = {entryId: journalEntryOrJEPage.id, x: noteAnchor.x, y: noteAnchor.y}
-            //Another hack - because we don't have event we recover the raw drop location
-            const clientX = (noteAnchor.x * canvas.stage.scale.x) + canvas.notes.worldTransform.tx;
-            const clientY = (noteAnchor.y * canvas.stage.scale.y) + canvas.notes.worldTransform.ty;
+            //Create a normal Journal Entry / JournalEntryPage Note matching Foundry V14 NotesLayer#_onDropData
+            const droppedIsPage = (typeof JournalEntryPage !== "undefined" && journalEntryOrJEPage instanceof JournalEntryPage)
+                || journalEntryOrJEPage?.documentName === "JournalEntryPage";
+            const entry = droppedIsPage ? journalEntryOrJEPage.parent : journalEntryOrJEPage;
+            const baseNoteData = {
+                entryId: entry?.id,
+                x: noteAnchor.x,
+                y: noteAnchor.y,
+                ...(typeof canvas.notes?.getMaxSort === "function" ? {sort: Math.max(canvas.notes.getMaxSort() + 1, 0)} : {}),
+                ...(droppedIsPage ? {pageId: journalEntryOrJEPage.id} : {})
+            };
+            const noteData = canvas.notes?.paletteCreateData
+                ? mergeObject(baseNoteData, canvas.notes.paletteCreateData, {inplace: false})
+                : baseNoteData;
+            const scaleX = canvas.stage?.scale?.x ?? 1;
+            const scaleY = canvas.stage?.scale?.y ?? 1;
+            const tx = canvas.notes?.worldTransform?.tx ?? 0;
+            const ty = canvas.notes?.worldTransform?.ty ?? 0;
+            const clientX = (noteAnchor.x * scaleX) + tx;
+            const clientY = (noteAnchor.y * scaleY) + ty;
             return canvas.notes._createPreview(noteData, {top: clientY - 20, left: clientX + 40});
         }
     }//end async checkForQEAndCreateNote()
 }
 
-//Delete any corresponding Map Notes if you delete the Journal Entry
-Hooks.on("deleteJournalEntry", EncounterNote.delete);
+if (typeof Hooks !== "undefined") {
+    //Delete any corresponding Map Notes if you delete the Journal Entry
+    Hooks.on("deleteJournalEntry", EncounterNote.delete);
 
-//Pretty up the first Map Note (hopefully we can do the same for others)
-Hooks.on(`renderEncounterNoteConfig`, async (noteConfig, html, data) => {
-    const updateEncounterMapNote = game.i18n.localize("QE.UpdateEncounterMapNote.BUTTON");
-    html.find('button[name="submit"]').text(updateEncounterMapNote);
-});
-
-//1.0.1: Instant Encounters - intercept Note creation and check if it's an Instant Encounter (initially with a dialog)
-//If you drag a Quick Encounter Journal Entry to the Scene, then intercept it to render it similarly,
-//and also ask about Instant Encounters
-//Note that intercepting preCreateNoteDocument is too late because we are approving the preview at that point
-//and renderNoteConfig it's too difficult to change the form of the Note
-Hooks.on(`dropCanvasData`, (canvas, data) => {
-    //This is a hack because we're basically replicating canvas.notes._onDropData()
-    // Acquire Journal entry 
-    //- because it's async and this hook can't be (otherwise it prematurely returns true and creates a preview) use .then chaining
-    //1.1.5 check for either JournalEntry OR JournalEntryPage
-    if ((data?.type === "JournalEntry") || (data?.type === "JournalEntryPage")) {
-        let cls;
-        if (QuickEncounter.isFoundryV12Plus) {
-            cls = getDocumentClass(data?.type);
-        } else if (data?.type === "JournalEntry") {
-            cls = JournalEntry;
-        } else if (data?.type === "JournalEntryPage") {
-            cls = JournalEntryPage;
+    //Pretty up the first Map Note (hopefully we can do the same for others)
+    Hooks.on(`renderEncounterNoteConfig`, async (noteConfig, html, data) => {
+        const updateEncounterMapNote = game.i18n.localize("QE.UpdateEncounterMapNote.BUTTON");
+        if (typeof html?.find === "function") {
+            html.find('button[name="submit"]').text(updateEncounterMapNote);
+        } else if (typeof html?.querySelector === "function") {
+            const btn = html.querySelector('button[name="submit"], button[type="submit"]');
+            if (btn) btn.textContent = updateEncounterMapNote;
         }
-        cls.fromDropData(data).then(j => {
-            EncounterNote.checkForQEAndCreateNote(j, data);
-        });
-    } else {return true;}   //handle dropping something else
-    return false;   //stop processing - we're replacing Journal Note creation entirely
-});
+    });
+
+    //1.0.1: Instant Encounters - intercept Note creation and check if it's an Instant Encounter (initially with a dialog)
+    Hooks.on(`dropCanvasData`, (canvas, data) => {
+        if ((data?.type === "JournalEntry") || (data?.type === "JournalEntryPage")) {
+            let cls;
+            if (QuickEncounter.isFoundryV12Plus) {
+                cls = getDocumentClass(data?.type);
+            } else if (data?.type === "JournalEntry") {
+                cls = JournalEntry;
+            } else if (data?.type === "JournalEntryPage") {
+                cls = JournalEntryPage;
+            }
+            cls.fromDropData(data).then(j => {
+                EncounterNote.checkForQEAndCreateNote(j, data);
+            });
+        } else {return true;}   //handle dropping something else
+        return false;   //stop processing - we're replacing Journal Note creation entirely
+    });
+}

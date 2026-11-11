@@ -1,2 +1,5 @@
 token_mold.js
 modules/EncounterNote-Instant.js
+.DS_Store
+node_modules/
+*.zip

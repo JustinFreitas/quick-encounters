@@ -270,12 +270,12 @@ import {EncounterNote} from './EncounterNote.js';
 import {QESheet} from './QESheet.js';
 import {NamedGroups} from './NamedGroups.js';
 
-const duplicate = foundry.utils?.duplicate ?? globalThis.duplicate;
-const mergeObject = foundry.utils?.mergeObject ?? globalThis.mergeObject;
+const deepClone = (val) => (globalThis.foundry?.utils?.deepClone ?? globalThis.foundry?.utils?.duplicate ?? globalThis.duplicate ?? ((x) => JSON.parse(JSON.stringify(x))))(val);
+const mergeObject = (...args) => (globalThis.foundry?.utils?.mergeObject ?? globalThis.mergeObject ?? Object.assign)(...args);
 
 export const QE = {
     MODULE_NAME : "quick-encounters",
-    MODULE_VERSION : "14.1.4",
+    MODULE_VERSION : "14.1.7",
     TOKENS_FLAG_KEY : "tokens",
     QE_JSON_FLAG_KEY : "quickEncounter",
     ACTOR : "Actor"
@@ -283,7 +283,7 @@ export const QE = {
 
 
 //Matches "ndx+/-m" with/without spaces at the beginning of the string
-export const dieRollReg = /^([0-9]+\s*d[4,6,8,10,12](?:\s*[+,-]\s*[0-9]+)*)/;
+export const dieRollReg = /^([0-9]+\s*d(?:100|20|12|10|[23468])(?:\s*[+-]\s*[0-9]+)*)/i;
 
 export class QuickEncounter {
     constructor(qeData={}) {
@@ -395,10 +395,12 @@ export class QuickEncounter {
     checkAndFixOriginalNoteData(clickedNote) {
         //0.6.13: If originalNoteData is not set, we try to recover it from savedTokens
         if (!clickedNote || this.originalNoteData || !this.extractedActors?.length) {return false;}
+        const noteDoc = clickedNote.document ?? clickedNote.data ?? clickedNote;
+        if (noteDoc?.x === undefined || noteDoc?.y === undefined) {return false;}
         for (const eActor of this.extractedActors) {
-            for (const std of eActor.savedTokensData) {
-                if ((std.x === clickedNote.data.x) && (std.y === clickedNote.data.y)) {
-                    this.originalNoteData = clickedNote.data;
+            for (const std of (eActor.savedTokensData ?? [])) {
+                if ((std.x === noteDoc.x) && (std.y === noteDoc.y)) {
+                    this.originalNoteData = typeof noteDoc.toObject === "function" ? noteDoc.toObject() : {...noteDoc};
                     return true;    //yes we were able to fix - serialize
                 }
             }
@@ -601,29 +603,29 @@ export class QuickEncounter {
 
 
     static onRenderTokenHUD(app, html, data) {
-        if (!game.user.isGM) return;
-        const $html = $(html);
-        const button = $(`
-            <div class="control-icon" title="${game.i18n.localize("QE.CreateQuickEncounter.BUTTON")}">
-                <i class="fa-solid fa-hand-fist"></i>
-            </div>
-        `);
-        button.click(event => {
+        if (!game.user?.isGM) return;
+        const root = html?.[0] ?? html;
+        const rightCol = root?.querySelector?.(".right");
+        if (!rightCol || rightCol.querySelector(".qe-token-hud-btn")) return;
+
+        const label = game.i18n.localize("QE.CreateQuickEncounter.BUTTON");
+        const button = rightCol.ownerDocument.createElement("div");
+        button.className = "control-icon qe-token-hud-btn";
+        button.setAttribute("data-tooltip", label);
+        button.setAttribute("aria-label", label);
+        button.innerHTML = `<i class="fa-solid fa-hand-fist"></i>`;
+        button.addEventListener("click", (event) => {
+            event.preventDefault();
             QuickEncounter.runAddOrCreate(event);
         });
-        $html.find(".right").append(button);
+        rightCol.appendChild(button);
     }
 
-    //v14 (Option 3 run path): The in-journal "Run Quick Encounter" button relies on the pre-v13
-    //JournalSheet hooks/jQuery DOM which don't fire for v14's ApplicationV2 journals. Instead we run
-    //a Quick Encounter directly when its Map Note is double-clicked (see the libWrapper on
-    //Note#_onClickLeft2 at the bottom of this file). Given a clicked Note placeable, returns the
-    //associated QuickEncounter if it has one, else null.
+    //v14: Run a Quick Encounter directly when its Map Note is double-clicked (see libWrapper on
+    //Note#_onClickLeft2). Supports both serialized QE flags (Method 1) and embedded @UUID[Actor.<id>]
+    //links in room journal pages (Method 2), whether the journal sheet is open or closed.
     static quickEncounterFromNote(note) {
         if (!note) {return null;}
-        //In v10+ the QE is serialized into the specific JournalEntryPage the Note points at
-        //(note.page), so check that first. Fall back to the JournalEntry and its pages for
-        //older single-page journals.
         const candidates = [];
         if (note.page) {candidates.push(note.page);}
         const entry = note.entry ?? note.page?.parent ?? note.document?.entry;
@@ -632,7 +634,7 @@ export class QuickEncounter {
             if (entry.pages) {candidates.push(...entry.pages);}
         }
         for (const doc of candidates) {
-            const qe = QuickEncounter.deserializeFromJournalEntry(doc);
+            const qe = QuickEncounter.extractQuickEncounterFromJEOrEmbedded(doc);
             if (qe?.journalEntry) {
                 //Remember which Note was clicked so run() places tokens around the correct position
                 qe.journalEntry.clickedNote = note;
@@ -826,15 +828,21 @@ export class QuickEncounter {
         //And create the Map Note - needs journalEntry.id to be set already
         const newNote = await EncounterNote.place(quickEncounter);
         //0.6.13: Record the Map Note data because we will use it to distinguish between the original and copied Scene Notes
-        quickEncounter.originalNoteData = newNote?.data;
+        const newNoteDoc = newNote?.document ?? newNote;
+        quickEncounter.originalNoteData = typeof newNoteDoc?.toObject === "function"
+            ? newNoteDoc.toObject()
+            : (newNoteDoc?.data ?? null);
         
         //v0.6.1k Update the created/changed QuickEncounter into the Journal Entry
-        quickEncounter.serializeIntoJournalEntry(qeJournalEntry);
+        await quickEncounter.serializeIntoJournalEntry(qeJournalEntry);
 
         //v0.6.3: Show the Journal Sheet last so it can see the Map Note
-        //v1.1.0c: Create a Journal Sheet from the parent Journal Entry (which will show the sub-page if there is one)
-        const ejSheet = new JournalSheet(journalEntry);
-        ejSheet.render(true);   //0.6.1: This will also pop-open a QE dialog if you have that setting
+        if (journalEntry?.sheet) {
+            journalEntry.sheet.render(QuickEncounter.isFoundryV14Plus ? {force: true} : true);
+        } else {
+            const ejSheet = new JournalSheet(journalEntry);
+            ejSheet.render(true);
+        }
     }
 
 
@@ -848,10 +856,11 @@ export class QuickEncounter {
         let quickEncounter = QuickEncounter.createQuickEncounterAndAdd(controlledAssets);
         //FIXME: add() already calls serializeIntoJournalEntry(), but here we are updating with the source journalEntry
         quickEncounter.serializeIntoJournalEntry(openJournalEntry);
-        //Force a re-render which should pop up the QE dialog
-        //FIXME: Is this necessary? I thought setFlag() would already force a re-render of the JE
         //1.1.4 If the sheet is showing, then re-render
-        if (openJournalEntry.sheet) {openJournalEntry.sheet.render(true);}
+        const targetSheet = openJournalEntry?.sheet ?? openJournalEntry?.parent?.sheet;
+        if (targetSheet) {
+            targetSheet.render(QuickEncounter.isFoundryV14Plus ? {force: true} : true);
+        }
     }
 
 
@@ -907,7 +916,7 @@ export class QuickEncounter {
             controlledTokensData = controlledTokens.map(ct => { return ct.data});
         }
         //TODO: Is this necessary, or could we just remove controlledTokensData?
-        const newSavedTokensData = duplicate(controlledTokensData);
+        const newSavedTokensData = deepClone(controlledTokensData);
 
         //Find set of distinct actors - some/all of these may be new if the addTokens is being called from create
         let tokenActorIds = new Set();
@@ -991,17 +1000,20 @@ export class QuickEncounter {
         //Use tilesData because tiles is too deep to store in flags
         //v0.8.2b: Store whether this tile is background (default) or foreground - for Foundry 0.7.x should set ctd.layer="background"    
         let controlledTilesData = controlledTiles.map(ct => {
-            //0.8.3c: Use the toObject() function to get a shallow copy (without prototypes) of controlledTiles.data
-            let ctd = ct.data;
-            if (QuickEncounter.isFoundryV8Plus) {
+            let ctd;
+            if (QuickEncounter.isFoundryV10Plus && ct.document) {
+                ctd = ct.document.toObject();
+            } else if (QuickEncounter.isFoundryV8Plus) {
                 ctd = ct.data.toObject();
+            } else {
+                ctd = ct.data;
             }
             ctd.layer = ct.document?.layer?.options?.name ?? "background";
             return ctd;
         });
 
         if (!this.savedTilesData) {this.savedTilesData = [];}
-        this.savedTilesData = this.savedTilesData.concat(duplicate(controlledTilesData));
+        this.savedTilesData = this.savedTilesData.concat(deepClone(controlledTilesData));
 
         //Delete the existing tokens (because they will be replaced)
         const controlledTilesIds = controlledTiles.map(ct => {return ct.id});
@@ -1018,12 +1030,14 @@ export class QuickEncounter {
         //0.5.0: Check if there's an existing open Tutorial
         const existingTutorial = QuickEncounter.findOpenQETutorial();
         if (existingTutorial) {
-            existingTutorial.maximize();
+            existingTutorial.maximize?.();
+            existingTutorial.bringToFront?.();
             return;
         }
 
         //Create a new JournalEntry - with info on how to use Quick Encounters
-        const howToUseJournalEntry = await renderTemplate('modules/quick-encounters/templates/how-to-use.html');
+        const renderTpl = foundry.applications?.handlebars?.renderTemplate ?? renderTemplate;
+        const howToUseJournalEntry = await renderTpl('modules/quick-encounters/templates/how-to-use.html');
         const title =  game.i18n.localize("QE.HowToUse.TITLE");
         const content = howToUseJournalEntry;
 
@@ -1037,7 +1051,7 @@ export class QuickEncounter {
         const journalEntry = await getDocumentClass("JournalEntry").create(journalData);
 
         if (QuickEncounter.isFoundryV12Plus) {
-            //v12.1.1: In Foundry v12 it doesn't appear to create a Journal Entry Page by default
+            //v12.1.1: In Foundry v12+ create a Journal Entry Page for the tutorial
             const journalEntryData = {
                 name: journalEntry.name,
                 sort: 100000,
@@ -1046,11 +1060,15 @@ export class QuickEncounter {
                     content: content,
                     format: CONST.JOURNAL_ENTRY_PAGE_FORMATS.HTML}                
             }
-            const journalEntryPage = await getDocumentClass("JournalEntryPage").create(journalEntryData, {parent: journalEntry, pack: null, renderSheet:false});
+            await getDocumentClass("JournalEntryPage").create(journalEntryData, {parent: journalEntry, pack: null, renderSheet:false});
         }
 
-        const ejSheet = new JournalSheet(journalEntry);
-        ejSheet.render(true);
+        if (journalEntry?.sheet) {
+            journalEntry.sheet.render(QuickEncounter.isFoundryV14Plus ? {force: true} : true);
+        } else {
+            const ejSheet = new JournalSheet(journalEntry);
+            ejSheet.render(true);
+        }
     }
 
 
@@ -1058,68 +1076,109 @@ export class QuickEncounter {
     *
     */
     static findQuickEncounter() {
-        //Return either a Quick Encounter, a JournalPageSheet, a JournalEntryPage, or null (in order of priority)
-        if (Object.keys(ui.windows).length !== 0) {
-            let openJournalSheet = null;
-            //1.1.4 FoundryV10 - look at the JournalPage children of each JournalSheet for a QuickEncounter
-            if (QuickEncounter.isFoundryV10Plus) {
-                //1.1.4d Look for any open QESheet firstly (if you have multiple, you'll get "the first" one)
-                for (let w of Object.values(ui.windows)) {
-                    if (w instanceof QESheet) {return w.object;}
-                }
-                //1.1.4d Look for an open JournalPageSheet (this works in single- or multi-page mode)
-                for (let w of Object.values(ui.windows)) {
-                    if (w instanceof JournalPageSheet) {return w.object;}
-                }
-                //1.1.4d Look for an open JournalSheet and pick the currently selected JournalEntryPage (in single-mode)
-                for (let w of Object.values(ui.windows)) {
-                    if ((w instanceof JournalSheet) && (w.mode === 1)) {
-                        //Get the currently selected JournalEntryPage
-                        const journalEntryPage = w.pageIndex < w.object.pages.size ? Array.from(w.object.pages)[w.pageIndex] : null;
-                        if (journalEntryPage) {return journalEntryPage;}
+        //Return either a Quick Encounter, a JournalEntryPage, a JournalEntry, or null (in order of priority)
+        //1. Foundry v14+ ApplicationV2 instances (foundry.applications.instances)
+        if (globalThis.foundry?.applications?.instances?.size) {
+            const v2Apps = Array.from(foundry.applications.instances.values()).filter(w => w?.rendered);
+            for (const w of v2Apps) {
+                if (w instanceof QESheet && w.object) {return w.object;}
+            }
+            const V2JournalPageSheet = foundry.applications.sheets?.journal?.JournalEntryPageSheet;
+            if (V2JournalPageSheet) {
+                for (const w of v2Apps) {
+                    if ((w instanceof V2JournalPageSheet) && !w.isView && w.document) {
+                        return QuickEncounter.extractQuickEncounterFromJEOrEmbedded(w.document, w.element) ?? w.document;
                     }
                 }
             }
-            //Otherwise look for JournalSheets, including Monks Enhanced Journal
-            for (let w of (this instanceof JournalSheet ? [this] : Object.values(ui.windows))) {
-                ////0.9.1a: (from ironmonk88) Check to see if this is an Enhanced Journal window and get the subsheet
-                if (w.subsheet) {w = w.subsheet;}
-                //Check open windows for a Journal Sheet with a Map Note and embedded Actors
-                if (w instanceof JournalSheet) {
-                    openJournalSheet = w;
-                    const quickEncounter = QuickEncounter.extractQuickEncounter(w);
-                    if (quickEncounter) {return quickEncounter;}
+            const V2JournalEntrySheet = foundry.applications.sheets?.journal?.JournalEntrySheet;
+            if (V2JournalEntrySheet) {
+                for (const w of v2Apps) {
+                    if (w instanceof V2JournalEntrySheet && w.document) {
+                        const activePage = (w.pageId ? w.document.pages?.get(w.pageId) : null)
+                            ?? w.document.pages?.values()?.next()?.value;
+                        if (activePage) {
+                            const pageEl = w.parts?.[activePage.id] ?? w.element;
+                            const qe = QuickEncounter.extractQuickEncounterFromJEOrEmbedded(activePage, pageEl);
+                            if (qe) {return qe;}
+                            return activePage;
+                        }
+                        const jeQE = QuickEncounter.extractQuickEncounterFromJEOrEmbedded(w.document, w.element);
+                        return jeQE ?? w.document;
+                    }
                 }
-                //1.1.4c Changed to return JE rather than sheet
-                if (openJournalSheet) {return openJournalSheet.object;}
+            }
+        }
+
+        //2. Legacy ApplicationV1 windows (ui.windows)
+        if (globalThis.ui?.windows && Object.keys(ui.windows).length !== 0) {
+            let openJournalSheet = null;
+            if (QuickEncounter.isFoundryV10Plus) {
+                for (let w of Object.values(ui.windows)) {
+                    if (w instanceof QESheet) {return w.object;}
+                }
+                if (typeof JournalPageSheet !== "undefined") {
+                    for (let w of Object.values(ui.windows)) {
+                        if (w instanceof JournalPageSheet) {return w.object;}
+                    }
+                }
+                if (typeof JournalSheet !== "undefined") {
+                    for (let w of Object.values(ui.windows)) {
+                        if ((w instanceof JournalSheet) && (w.mode === 1)) {
+                            const journalEntryPage = w.pageIndex < w.object.pages.size ? Array.from(w.object.pages)[w.pageIndex] : null;
+                            if (journalEntryPage) {return journalEntryPage;}
+                        }
+                    }
+                }
+            }
+            if (typeof JournalSheet !== "undefined") {
+                for (let w of (this instanceof JournalSheet ? [this] : Object.values(ui.windows))) {
+                    if (w.subsheet) {w = w.subsheet;}
+                    if (w instanceof JournalSheet) {
+                        openJournalSheet = w;
+                        const quickEncounter = QuickEncounter.extractQuickEncounter(w);
+                        if (quickEncounter) {return quickEncounter;}
+                    }
+                    if (openJournalSheet) {return openJournalSheet.object;}
+                }
             }
         }
         return null;    
     }
 
     static findOpenQETutorial() {
-        if (Object.keys(ui.windows).length === 0) {return null;}
-        else {
-            let qeTutorial = null;
+        const tutorialTitle = game.i18n.localize("QE.HowToUse.TITLE");
+        if (globalThis.foundry?.applications?.instances?.size) {
+            const V2JournalEntrySheet = foundry.applications.sheets?.journal?.JournalEntrySheet;
+            for (const w of foundry.applications.instances.values()) {
+                if (w?.rendered && (!V2JournalEntrySheet || (w instanceof V2JournalEntrySheet))) {
+                    if (w.document?.name === tutorialTitle) {
+                        return w;
+                    }
+                }
+            }
+        }
+        if (!globalThis.ui?.windows || Object.keys(ui.windows).length === 0) {return null;}
+        let qeTutorial = null;
+        if (typeof JournalSheet !== "undefined") {
             for (let w of Object.values(ui.windows)) {
-                //Check open windows for the tutorial Journal Entry
                 if (w instanceof JournalSheet) {
                     const journalEntry = w.object;
-                    if (journalEntry && (journalEntry.name === game.i18n.localize("QE.HowToUse.TITLE"))) {
+                    if (journalEntry && (journalEntry.name === tutorialTitle)) {
                         qeTutorial = w;
                         break;
                     }
                 }
             }
-            return qeTutorial;
         }
+        return qeTutorial;
     }
 
 
 
     static extractQuickEncounter(journalSheet, htmlElements) {
-        const journalEntry = journalSheet?.object;
-        return QuickEncounter.extractQuickEncounterFromJEOrEmbedded(journalEntry, htmlElements);
+        const journalEntry = journalSheet?.document ?? journalSheet?.object;
+        return QuickEncounter.extractQuickEncounterFromJEOrEmbedded(journalEntry, htmlElements ?? journalSheet?.element);
     }
 
     static extractQuickEncounterFromJEOrEmbedded(journalEntry, htmlElements) {
@@ -1137,115 +1196,234 @@ export class QuickEncounter {
         if (!journalEntry) {return null;}
         let quickEncounter;
 
-        //Extract it the old (v0.5) way - this also still applies if you create a Journal Entry with Actor or Compendium links
-        //0.6 this now potentially includes Compendium links
-        //1.0.4c: If journalEntry is actually a JournalEntryPage, then content is stored differently
-        const computedHtmlElements = htmlElements ?? journalEntry.sheet.element;
+        const computedHtmlElements = htmlElements ?? journalEntry?.sheet?.element ?? null;
 
-        //v1.1.1b Extract RollTables as well (note these are not yet stored in the QuickEncounter, so if you modify the QE at all they will not be retained )
-        const {extractedActors, extractedRollTables} = QuickEncounter.extractFromEmbedded(computedHtmlElements);
-        const savedTokensData =  journalEntry.getFlag(QE.MODULE_NAME, QE.TOKENS_FLAG_KEY);
-        //v0.6.1: Backwards compatibility - set the isSavedToken flag
+        let extractedActors = [];
+        let extractedRollTables = [];
+        if (computedHtmlElements) {
+            ({extractedActors, extractedRollTables} = QuickEncounter.extractFromEmbedded(computedHtmlElements));
+        }
+        //Fallback for closed JournalEntry / JournalEntryPage (e.g. canvas drag-drop or Map Note double-click before opening sheet)
+        if (!extractedActors.length && !extractedRollTables.length) {
+            const rawText = journalEntry?.text?.content ?? journalEntry?.content ?? "";
+            if (typeof rawText === "string" && rawText.length > 0) {
+                ({extractedActors, extractedRollTables} = QuickEncounter.extractFromRawText(rawText));
+            }
+        }
+
+        const savedTokensData = journalEntry.getFlag?.(QE.MODULE_NAME, QE.TOKENS_FLAG_KEY);
         savedTokensData?.forEach(td => {td.isSavedToken = true;});
 
-        //Minimum Quick Encounter has a Journal Entry, and tokens or actors (or 0.6 Compendium which turns into Actors)
-        //If there isn't a map Note we may need to switch scenes
         if ((extractedActors && extractedActors.length) || (savedTokensData && savedTokensData.length) || (extractedRollTables && extractedRollTables.length)) {
             const qeData = {
                 qeVersion : 0.5,
-                journalEntry : journalEntry,        //1.0.4j: Preparatory to removing journalEntryId (could be JE or JE Page)
+                journalEntry : journalEntry,
                 journalEntryId : journalEntry.id,
                 extractedActors : extractedActors,
                 savedTokensData : savedTokensData,
                 extractedRollTables : extractedRollTables
-            }
+            };
             quickEncounter = new QuickEncounter(qeData);
         }
         return quickEncounter;
     }
 
+    static _parseLeadingMultiplier(prefixText) {
+        if (!prefixText) {return 1;}
+        // Check for inline roll syntax [[/r 1d6+1]] or [[1d6]] right before the link
+        const inlineRollMatch = prefixText.match(/\[\[(?:\/r(?:oll)?\s+)?([^\]]+)\]\]\s*(?:x\s*)?$/i);
+        if (inlineRollMatch) {
+            const formula = inlineRollMatch[1].trim();
+            const rollMatch = formula.match(dieRollReg);
+            if (rollMatch) {return rollMatch[0];}
+            const parsedInt = parseInt(formula, 10);
+            if (!Number.isNaN(parsedInt) && parsedInt > 0) {return parsedInt;}
+        }
+        const stripped = prefixText.replace(/<[^>]*>/g, " ");
+        const dieMatch = stripped.trim().match(/([0-9]+\s*d(?:100|20|12|10|[23468])(?:\s*[+-]\s*[0-9]+)*)\s*(?:x\s*)?$/i);
+        if (dieMatch) {
+            return dieMatch[1].trim();
+        }
+        const intMatch = stripped.match(/([0-9]+)[^0-9]*$/);
+        if (intMatch) {
+            const parsed = parseInt(intMatch[1], 10);
+            return (!Number.isNaN(parsed) && parsed > 0) ? parsed : 1;
+        }
+        return 1;
+    }
+
+    static extractFromRawText(rawText) {
+        const extractedActors = [];
+        const extractedRollTables = [];
+        if (typeof rawText !== "string" || !rawText) {
+            return {extractedActors, extractedRollTables};
+        }
+        const extractActorRollTables = Boolean(globalThis.game?.settings?.get?.(QE.MODULE_NAME, "extractActorRollTables"));
+        // Match @UUID[...]{Label} as well as legacy @Actor[id]{Label} / @Compendium[pack.id]{Label}
+        const linkRegex = /@(UUID|Actor|RollTable|Compendium)\[([^\]]+)\](?:\{([^}]*)\})?/g;
+        let lastIndex = 0;
+        let match;
+        while ((match = linkRegex.exec(rawText)) !== null) {
+            const [, directive, target, rawLabel] = match;
+            const segment = rawText.slice(lastIndex, match.index);
+            // Restrict multiplier lookback to the current line / list item
+            const linePrefix = segment.split(/\r?\n|<br\s*\/?>|<\/p>|<\/li>/i).pop() ?? "";
+            const multiplier = QuickEncounter._parseLeadingMultiplier(linePrefix);
+            lastIndex = linkRegex.lastIndex;
+
+            let docType = null;
+            let docId = null;
+            let dataPackName = null;
+
+            if (directive === "Actor") {
+                docType = QE.ACTOR;
+                docId = target.trim();
+            } else if (directive === "RollTable") {
+                docType = "RollTable";
+                docId = target.trim();
+            } else if (directive === "Compendium") {
+                const parts = target.trim().split(".");
+                docId = parts.pop();
+                if (parts[parts.length - 1] === "Actor" || parts[parts.length - 1] === "RollTable") {
+                    docType = parts.pop();
+                }
+                dataPackName = parts.join(".");
+                if (!docType) {
+                    const pack = globalThis.game?.packs?.get?.(dataPackName);
+                    docType = pack?.documentName ?? null;
+                }
+            } else if (directive === "UUID") {
+                const trimmed = target.trim();
+                if (trimmed.startsWith("Actor.")) {
+                    docType = QE.ACTOR;
+                    docId = trimmed.slice("Actor.".length);
+                } else if (trimmed.startsWith("RollTable.")) {
+                    docType = "RollTable";
+                    docId = trimmed.slice("RollTable.".length);
+                } else if (trimmed.startsWith("Compendium.")) {
+                    const rest = trimmed.slice("Compendium.".length);
+                    const parts = rest.split(".");
+                    docId = parts.pop();
+                    const maybeType = parts[parts.length - 1];
+                    if (["Actor", "Item", "JournalEntry", "RollTable", "Scene", "Macro"].includes(maybeType)) {
+                        docType = parts.pop();
+                        dataPackName = parts.join(".");
+                    } else {
+                        dataPackName = parts.join(".");
+                        const pack = globalThis.game?.packs?.get?.(dataPackName);
+                        docType = pack?.documentName ?? null;
+                    }
+                }
+            }
+
+            const label = (rawLabel ?? "").trim() || globalThis.game?.actors?.get?.(docId)?.name || docId;
+            if (docType === QE.ACTOR && docId) {
+                extractedActors.push({
+                    numActors: multiplier || 1,
+                    dataPackName: dataPackName || null,
+                    actorID: docId,
+                    name: label
+                });
+            } else if (extractActorRollTables && docType === "RollTable" && docId && !dataPackName) {
+                extractedRollTables.push({
+                    numActors: multiplier || 1,
+                    rollTableId: docId,
+                    name: label
+                });
+            }
+        }
+        return {extractedActors, extractedRollTables};
+    }
+
     static extractFromEmbedded(html) {
         const ACTOR_PERIOD = "Actor.";
-        //1.1.1c Extract Rolltable; we would still need to filter in only those that referenced Actors
         const ROLLTABLE = "RollTable";
         const ROLLTABLE_PERIOD = "RollTable.";
-        const extractActorRollTables = game.settings.get(QE.MODULE_NAME, "extractActorRollTables");
+        const extractActorRollTables = Boolean(globalThis.game?.settings?.get?.(QE.MODULE_NAME, "extractActorRollTables"));
 
-        //1.0.3a: Foundry v10 has changed the class (to content-link) and attributes used
         let searchTerms = {
             class : ".entity-link",
             dataType : "data-entity",
             dataID : "data-id"
-        }
+        };
         if (QuickEncounter.isFoundryV10Plus) {
             searchTerms = {
                 class : ".content-link",
                 dataType : "data-type",
                 dataID : "data-uuid"
-            }
+            };
         }
 
         const extractedActors = [];
-        //1.1.1b Extract Rolltables
         const extractedRollTables = [];
-        const INTREG = "([0-9]+)[^0-9]*$"; //Matches last "number followed by non-number at the end of a string"
+        const INTREG = /([0-9]+)[^0-9]*$/;
 
-        const entityLinks = html.find(searchTerms.class);
-        if (!entityLinks || !entityLinks.length) {return {extractedActors, extractedRollTables};}
-        entityLinks.each((i, el) => {
-            const element = $(el);
-            const dataEntity = element.attr(searchTerms.dataType);
-            let dataID = element.attr(searchTerms.dataID);
-            const dataName = element.text();
+        // Support native HTMLElement, DocumentFragment, or jQuery wrapper safely
+        const root = (typeof html?.querySelectorAll === "function")
+            ? html
+            : (typeof html?.[0]?.querySelectorAll === "function" ? html[0] : null);
+        if (!root) {
+            return {extractedActors, extractedRollTables};
+        }
 
-            //1.1.1b Move extraction of multiplier here so it can be used in both Actor and Rolltable
-            const prevSibling = element[0].previousSibling;
+        const entityLinks = root.querySelectorAll(searchTerms.class);
+        if (!entityLinks || !entityLinks.length) {
+            return {extractedActors, extractedRollTables};
+        }
+
+        for (const el of entityLinks) {
+            const dataEntity = el.getAttribute(searchTerms.dataType);
+            let dataID = el.getAttribute(searchTerms.dataID) ?? "";
+            const explicitId = el.getAttribute("data-id");
+            const dataName = (el.textContent ?? "").trim();
+
+            // Inspect previousSibling; if it's whitespace-only and preceded by an inline-roll or bold multiplier
+            // (e.g. `[[/r 1d6]] @UUID[...]` or `**3x** @UUID[...]`), inspect previousSibling.previousSibling.
+            let prevSibling = el.previousSibling;
+            if (prevSibling && prevSibling.nodeType === 3 && !prevSibling.textContent.trim() && prevSibling.previousSibling) {
+                prevSibling = prevSibling.previousSibling;
+            }
+
             let multiplier = 1;
-            //v0.6 Check for a die roll entry
             if (prevSibling) {
                 if (prevSibling.classList && prevSibling.classList.contains("inline-roll")) {
-                    //Try to get it from the data-formula attribute
-                    try {
-                        multiplier = prevSibling.attributes["data-formula"].value;
-                        if (!multiplier) {multiplier = 1;}
-                    } catch {
-                        //Otherwise try to parse it out
-                        multiplier = prevSibling.textContent.match(dieRollReg);
-                        multiplier = multiplier? multiplier[0] : 1;
+                    const formulaAttr = prevSibling.getAttribute?.("data-formula") ?? prevSibling.attributes?.["data-formula"]?.value;
+                    if (formulaAttr) {
+                        multiplier = formulaAttr;
+                    } else {
+                        const match = (prevSibling.textContent ?? "").match(dieRollReg);
+                        multiplier = match ? match[0] : 1;
                     }
                 } else {
-                    const possibleInts = prevSibling.textContent.match(INTREG);
-                    multiplier = parseInt(possibleInts ? possibleInts[0] : "1",10);
+                    multiplier = QuickEncounter._parseLeadingMultiplier(prevSibling.textContent ?? "");
                 }
             }
 
-            //0.6 If it's a Compendium we just have a data.pack attribute
-            const dataPackName = element.attr("data-pack"); //Not used if Actor
-            const dataLookup = element.attr("data-lookup");
-            //Get the dataPack entity type (has to be Actor)
-            const dataPack = game.packs.get(dataPackName);
+            const dataPackName = el.getAttribute("data-pack");
+            const dataLookup = el.getAttribute("data-lookup");
+            const dataPack = dataPackName ? globalThis.game?.packs?.get?.(dataPackName) : null;
 
             if ((dataEntity === QE.ACTOR) || (dataPack && (dataPack.documentName === QE.ACTOR))) {
-                //1.0.4d: FOr Foundry v10 the new UUID format is "Actor.xxxx" but we are still doing just actor lookup later (including for backward compatibility)
-                dataID = dataID.replace(ACTOR_PERIOD, ""); //remove Actor.
-
-                //If this is a Compendium, then that may use either data-lookup or data-id depending on the index
-                //Although in Foundry 0.7.4 I can't find _replaceCompendiumLink any more
+                if (dataPackName) {
+                    dataID = explicitId || dataID.split(".").pop() || dataLookup;
+                } else {
+                    dataID = dataID.replace(ACTOR_PERIOD, "") || explicitId || dataLookup;
+                }
                 extractedActors.push({
-                    numActors : multiplier  ? multiplier : 1,
-                    dataPackName : dataPackName,                    //if non-null then this is a Compendium reference
-                    actorID : dataID ? dataID : dataLookup,           //If Compendium sometimes this is the reference
+                    numActors : multiplier ? multiplier : 1,
+                    dataPackName : dataPackName || null,
+                    actorID : dataID ? dataID : dataLookup,
                     name : dataName
                 });
             } else if (extractActorRollTables && (dataEntity === ROLLTABLE)) {
-                dataID = dataID.replace(ROLLTABLE_PERIOD, ""); //remove Rolltable. (is this necessary since we are not trying to be backward compatible)
+                dataID = dataID.replace(ROLLTABLE_PERIOD, "") || explicitId;
                 extractedRollTables.push({
-                    numActors : multiplier ? multiplier : 1,    //applied to each Actor in the RollTable
+                    numActors : multiplier ? multiplier : 1,
                     rollTableId : dataID,
                     name: dataName
-                })
+                });
             }
-        });
+        }
 
         return {extractedActors, extractedRollTables};
     }
@@ -1328,12 +1506,42 @@ export class QuickEncounter {
                 if (rollTableObject) {
                     const {roll, results} = await rollTableObject.draw({displayChat : false});
                     for (const tableResult of results) {
-                        if (tableResult?.documentCollection === QE.ACTOR) {
+                        if (tableResult?.documentUuid) {
+                            const parsed = globalThis.foundry?.utils?.parseUuid?.(tableResult.documentUuid);
+                            let docType = parsed?.type ?? parsed?.documentType ?? null;
+                            let actorID = parsed?.id ?? parsed?.documentId ?? null;
+                            let dataPackName = null;
+                            if (parsed?.collection && parsed.collection !== globalThis.game?.actors) {
+                                dataPackName = parsed.collection.metadata?.id ?? parsed.collection.collection ?? null;
+                            }
+                            if (!docType || !actorID) {
+                                const trimmed = String(tableResult.documentUuid).trim();
+                                if (trimmed.startsWith("Actor.")) {
+                                    docType = QE.ACTOR;
+                                    actorID = trimmed.slice("Actor.".length);
+                                } else if (trimmed.startsWith("Compendium.")) {
+                                    const parts = trimmed.slice("Compendium.".length).split(".");
+                                    actorID = parts.pop();
+                                    if (parts[parts.length - 1] === "Actor") {
+                                        docType = parts.pop();
+                                    }
+                                    dataPackName = parts.join(".") || null;
+                                }
+                            }
+                            if (docType === QE.ACTOR && actorID) {
+                                extractedActors.push({
+                                    numActors: rollTable.numActors,
+                                    dataPackName,
+                                    actorID,
+                                    name: tableResult.name || tableResult.description || tableResult.text || ""
+                                });
+                            }
+                        } else if (tableResult?.documentCollection === QE.ACTOR) {
                             extractedActors.push({
-                                    numActors : rollTable.numActors,
-                                    dataPackName : null,        //only non-null if this were a compendium reference
-                                    actorID : tableResult.documentId ,      
-                                    name : tableResult.text                   
+                                numActors : rollTable.numActors,
+                                dataPackName : null,
+                                actorID : tableResult.documentId,
+                                name : tableResult.text || tableResult.name || ""
                             });
                         }
                     }
@@ -1619,12 +1827,12 @@ export class QuickEncounter {
                 matchingToken.addToCombatTracker = ctd.addToCombatTracker;
                 existingTokens.push(matchingToken);
             } else {
-                toCreateCombinedTokensData.push(duplicate(ctd));
+                toCreateCombinedTokensData.push(deepClone(ctd));
             }
         }
 
         //We do need to check that toCreateCombinedTokensData is not empty (if everything is already on the Scene)
-        const origCombinedTokensData = duplicate(toCreateCombinedTokensData);
+        const origCombinedTokensData = deepClone(toCreateCombinedTokensData);
         let tempCreatedTokens;
 
         //0.9.3f: Fix 0.8.0 deprecation warning: call canvas.scene.createEmbeddedDocuments() instead of Token.create()
@@ -1717,7 +1925,7 @@ export class QuickEncounter {
         if (QuickEncounter.isFoundryV8Plus) {
             createdTiles = shiftedTilesData.length ? await canvas.scene.createEmbeddedDocuments("Tile", shiftedTilesData) : [];
         } else {
-            createdTiles = await Tile.create(duplicate(shiftedTilesData));
+            createdTiles = await Tile.create(deepClone(shiftedTilesData));
         }
 
         return createdTiles;
@@ -1878,7 +2086,10 @@ export class QuickEncounter {
         if (!tokens || (game.system.id !== "dnd5e" && game.system.id !== "ose")) { return; }
         let totalXP = null;
         for (const token of tokens) {
-            totalXP += QuickEncounter.getActorXP(token.actor);
+            const xp = Number(QuickEncounter.getActorXP(token?.actor));
+            if (Number.isFinite(xp) && xp > 0) {
+                totalXP = (totalXP ?? 0) + xp;
+            }
         }
         return totalXP;
     }
@@ -1890,10 +2101,11 @@ export class QuickEncounter {
         let totalXP = null;
         if (extractedActors?.length) {
             for (const eActor of extractedActors) {
-                const actor = game.actors.get(eActor.actorID);
-                const actorXP = QuickEncounter.getActorXP(actor);
-                //Only include non-character tokens in XP
-                if (actorXP && ((QuickEncounter.isFoundryV10Plus && (actor.type === "npc")) || (actor.data.type === "npc"))) {
+                const actor = game.actors?.get?.(eActor.actorID);
+                const actorXP = Number(QuickEncounter.getActorXP(actor));
+                const actorType = actor?.type ?? actor?.data?.type;
+                //Only include non-character tokens (5e "npc" or OSE "monster") in XP
+                if (Number.isFinite(actorXP) && actorXP > 0 && (actorType === "npc" || actorType === "monster")) {
                     if (!totalXP) {totalXP = 0;}
                     //Allow for numActors being a roll (e.g. [[/r 1d4]]) in which case we ignore the XP
                     //although we probably should provide a range or average
@@ -2036,13 +2248,39 @@ export class QuickEncounter {
     //without migrating the QESheet companion dialog (clicking runs the encounter directly).
     static async onRenderJournalEntryPageSheetV14(app, element, context, options) {
         if (!QuickEncounter.isFoundryV14Plus || !game.user?.isGM || !element) {return;}
+        // Suppress on standalone page edit windows so editing prose/markdown doesn't duplicate QESheet
+        if (app?.options?.mode === "edit" && !app?.isView) {return;}
 
-        //In v14 app.document is the JournalEntryPage; the QE flag is stored on the page (fall back to
-        //the parent JournalEntry for legacy single-page journals).
+        //In v14 app.document is the JournalEntryPage:
+        // 1) Method 1: explicit QE flag stored on the page
+        // 2) Legacy single-page migration: QE flag stored on parent JournalEntry (only for page 0)
+        // 3) Method 2: embedded @UUID[Actor.<id>] / Compendium Actor / RollTable links in page HTML
         const page = app.document;
-        const quickEncounter = QuickEncounter.deserializeFromJournalEntry(page)
-            ?? QuickEncounter.deserializeFromJournalEntry(page?.parent);
+        let quickEncounter = QuickEncounter.deserializeFromJournalEntry(page);
+        if (!quickEncounter && page?.parent) {
+            const parentQE = QuickEncounter.deserializeFromJournalEntry(page.parent);
+            if (parentQE) {
+                const page0 = page.parent.pages?.values?.()?.next?.()?.value;
+                if (page === page0) {
+                    parentQE.serializeIntoJournalEntry(page0);
+                    parentQE.isMigratedToV10 = true;
+                    parentQE.serializeIntoJournalEntry(page.parent);
+                    delete parentQE.isMigratedToV10;
+                    quickEncounter = parentQE;
+                }
+            }
+        }
+        if (!quickEncounter) {
+            quickEncounter = QuickEncounter.extractQuickEncounterFromEmbedded(page, element);
+        }
         if (!quickEncounter) {return;}  //not a Quick Encounter page - leave the sheet untouched
+
+        if (page && !page.clickedNote && (QuickEncounter.hoveredNote?.entry?.id === page.parent?.id || QuickEncounter.hoveredNote?.page?.id === page.id)) {
+            page.clickedNote = QuickEncounter.hoveredNote;
+        }
+        if (quickEncounter.checkAndFixOriginalNoteData(page?.clickedNote)) {
+            quickEncounter.serializeIntoJournalEntry();
+        }
 
         //Avoid duplicating the button if the page re-renders
         element.querySelector("#QuickEncounterIntro")?.remove();
@@ -2087,8 +2325,9 @@ export class QuickEncounter {
             });
             app.qeDialog = qeDialog;
         }
-        if (game.settings.get(QE.MODULE_NAME, "showQEAutomatically") || quickEncounter?.showQEOnce) {
+        if (game.settings.get(QE.MODULE_NAME, "showQEAutomatically") || quickEncounter?.showQEOnce || page?.showQEOnce) {
             delete quickEncounter.showQEOnce;
+            if (page) { delete page.showQEOnce; }
             qeDialog.render({force: true});
         }
     }
@@ -2159,12 +2398,12 @@ export class QuickEncounter {
 // foundry.appv1.api.Dialog. Resolve whichever exists at load time so the
 // `extends` below doesn't throw "Class extends value undefined" during import
 // (which would abort this whole module and stop all of its hooks registering).
-export const BaseDialog = (typeof Dialog !== "undefined" && Dialog) || foundry?.appv1?.api?.Dialog;
+export const BaseDialog = (typeof Dialog !== "undefined" && Dialog) || globalThis.foundry?.appv1?.api?.Dialog || class {};
 
 export class Dialog3 extends BaseDialog {
     //1.0.2: Pass the event through to the button callback
     static async buttons3({title, content, button1cb, button2cb, button3cb, buttonLabels, options={}}) {
-        const DialogClass = globalThis.DialogV2 || foundry?.applications?.api?.DialogV2;
+        const DialogClass = globalThis.DialogV2 || globalThis.foundry?.applications?.api?.DialogV2;
         if (DialogClass) {
             const buttons = [
                 {
@@ -2194,7 +2433,7 @@ export class Dialog3 extends BaseDialog {
             const classes = Array.isArray(options.classes) 
                 ? Array.from(new Set(["ose", "dialog", ...options.classes]))
                 : ["ose", "dialog"];
-            const position = foundry.utils.mergeObject({
+            const position = mergeObject({
                 width: options.width || 400,
                 height: options.height || "auto"
             }, options.position || {});
@@ -2208,7 +2447,7 @@ export class Dialog3 extends BaseDialog {
                 classes: classes,
                 position: position
             });
-            dialog.render(true);
+            dialog.render({ force: true });
             return dialog;
         }
         //Also can function as a generic 2-button dialog by passing button3b=null
@@ -2274,6 +2513,7 @@ export class Dialog3 extends BaseDialog {
 
 
 /** HOOKS */
+if (typeof Hooks !== "undefined") {
 //0.6.13: Can't hook on actually clicking on the Note, so on hoverIn/hoverOut we record which Note we're on
 //and then set qeJournalEntry.clickedNote in the renderJournalEntry Hook
 Hooks.on("hoverNote", (note, startedHover) => {
@@ -2335,6 +2575,76 @@ Hooks.on('closeJournalSheet', async (journalSheet, html) => {
     delete journalEntry.clickedNote;
 });
 
+//v14: ApplicationV2 JournalEntrySheet close & header controls
+Hooks.on("closeJournalEntrySheet", async (app) => {
+    if (!game.user?.isGM) {return;}
+    const journalEntry = app.document;
+    if (!journalEntry) {return;}
+
+    const hasTutorialEl = Boolean(app.element?.querySelector?.("#QuickEncountersTutorial"));
+    const isTutorialDoc = hasTutorialEl || (
+        journalEntry.name === game.i18n.localize("QE.HowToUse.TITLE")
+        && Array.from(journalEntry.pages?.values?.() ?? []).some(p => p?.text?.content?.includes?.("QuickEncountersTutorial"))
+    );
+    if (isTutorialDoc && game.journal?.get?.(journalEntry.id)) {
+        const JournalEntryCls = (typeof getDocumentClass === "function" ? getDocumentClass("JournalEntry") : null) ?? JournalEntry;
+        await JournalEntryCls.deleteDocuments([journalEntry.id]);
+    }
+
+    if (app.qeDialog) {
+        app.qeDialog.close();
+        delete app.qeDialog;
+    }
+    for (const pageId of journalEntry.pages?.keys?.() ?? []) {
+        const pageSheet = app.getPageSheet?.(pageId);
+        if (pageSheet?.qeDialog) {
+            pageSheet.qeDialog.close();
+            delete pageSheet.qeDialog;
+        }
+        const page = journalEntry.pages.get(pageId);
+        if (page) { delete page.clickedNote; }
+    }
+    delete journalEntry.clickedNote;
+});
+
+Hooks.on("getHeaderControlsApplicationV2", (app, controls) => {
+    if (!QuickEncounter.isFoundryV14Plus || !game.user?.isGM) {return;}
+    const doc = app?.document;
+    if (doc?.documentName !== "JournalEntry") {return;}
+    if (controls.some(c => c.action === "showQE")) {return;}
+    controls.push({
+        icon: "fa-solid fa-hand-fist",
+        label: "QE.JEBorder.ShowQE",
+        action: "showQE",
+        onClick: async () => {
+            const activePageIds = Array.isArray(app._pages) && app._pages.length
+                ? app._pages
+                : (app.pageId ? [app.pageId] : Array.from(doc.pages?.keys?.() ?? []));
+            for (const pageId of activePageIds) {
+                const pageSheet = app.getPageSheet?.(pageId);
+                if (pageSheet?.qeDialog) {
+                    if (pageSheet.qeDialog.object) {
+                        pageSheet.qeDialog.object.hideQE = null;
+                    }
+                    pageSheet.qeDialog.render({ force: true });
+                } else {
+                    const page = doc.pages?.get?.(pageId);
+                    const pageEl = app.element?.querySelector?.(`[data-page-id="${pageId}"]`) ?? pageSheet?.element;
+                    const qe = QuickEncounter.extractQuickEncounterFromJEOrEmbedded(page, pageEl);
+                    if (qe && pageSheet) {
+                        pageSheet.qeDialog = new QESheet(qe, {
+                            qeJournalEntry: page,
+                            title: pageSheet.title ?? page?.name,
+                            isFromCompendium: page?.pack ?? doc?.pack ?? null
+                        });
+                        pageSheet.qeDialog.render({ force: true });
+                    }
+                }
+            }
+        }
+    });
+});
+
 
 //1.0.4c: Foundry v10.277 - support for multipage Journal
 Hooks.on(`renderJournalPageSheet`, QuickEncounter.onRenderJournalPageSheet )
@@ -2346,6 +2656,9 @@ Hooks.on("closeJournalEntryPageSheet", async (app) => {
     if (app.qeDialog) {
         app.qeDialog.close();
         delete app.qeDialog;
+    }
+    if (app.document) {
+        delete app.document.clickedNote;
     }
 })
 //Don't have to worry about Tutorial (deal with that on close Journal Entry)
@@ -2392,3 +2705,4 @@ Hooks.once("setup", () => {
         return wrapped(...args);
     }, "MIXED");
 });
+}

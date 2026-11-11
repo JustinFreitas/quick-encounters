@@ -53,7 +53,7 @@
         {{#each rollTables}}
         <div class="flexrow">
             <div class="rolltable-container" {{#unless @root/isFromCompendium}}data-action="removeRollTable" data-row="{{@index}}"{{/unless}}>
-                <img class='actor-portrait' title="{{localize 'QE.QuickEncounterDialog.Remove'  name=this.name}}" src="modules\\quick-encounters\\img\\icons8-grid-3-80.png\"
+                <img class="actor-portrait" title="{{localize 'QE.QuickEncounterDialog.Remove'  name=this.name}}" src="modules/quick-encounters/img/icons8-grid-3-80.png"
                     id="{{@index}}" />
                 <div class="actor-subtract">
                     <i class="fa-solid fa-minus" title="{{localize 'QE.QuickEncounterDialog.Remove' name=this.name}}" id="{{@index}}"></i>

@@ -56,7 +56,8 @@ export class NamedGroups {
     static getGroups() {
         //Always return a fresh array so callers can't mutate the stored reference
         const groups = game.settings.get(QE.MODULE_NAME, NAMED_GROUPS_SETTING) ?? [];
-        return Array.isArray(groups) ? foundry.utils.duplicate(groups) : [];
+        const clone = foundry.utils.deepClone ?? foundry.utils.duplicate;
+        return Array.isArray(groups) ? clone(groups) : [];
     }
 
     static getGroup(id) {
@@ -135,7 +136,8 @@ export class NamedGroups {
         const quickEncounter = new QuickEncounter();
         //Deep-copy so the run (which mutates extractedActors with generated tokens) can't
         //corrupt the stored definition.
-        quickEncounter.extractedActors = foundry.utils.duplicate(group.extractedActors);
+        const clone = foundry.utils.deepClone ?? foundry.utils.duplicate;
+        quickEncounter.extractedActors = clone(group.extractedActors);
         //journalEntry is required by run(); a transient placeholder is enough because the
         //instant-encounter path never reads back from a Map Note.
         quickEncounter.journalEntry = {clickedNote: null};
@@ -180,7 +182,7 @@ export class NamedGroups {
         //`render` option, which is where we attach the per-row Place/Delete listeners.
         await DialogV2.wait({
             window: {title: game.i18n.localize("QE.NamedGroups.Picker.TITLE")},
-            classes: ["dialog"],
+            classes: ["ose", "dialog"],
             position: { width: 420, height: "auto" },
             content,
             buttons: [{action: "close", label: game.i18n.localize("QE.NamedGroups.Picker.CLOSE"), default: true}],
@@ -210,7 +212,7 @@ export class NamedGroups {
                         const group = NamedGroups.getGroup(id);
                         const confirmed = await DialogV2.confirm({
                             window: {title: game.i18n.localize("QE.NamedGroups.Picker.TITLE")},
-                            classes: ["dialog"],
+                            classes: ["ose", "dialog"],
                             position: { width: 380, height: "auto" },
                             content: `<p>${game.i18n.format("QE.NamedGroups.ConfirmDelete.PROMPT", {groupName: group?.groupName ?? ""})}</p>`
                         });

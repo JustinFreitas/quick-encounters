@@ -23,6 +23,14 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
           fetch-depth: 0
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Run unit tests
+        run: npm test
+
       # The release tag is the source of truth for the version.
       # Strip a leading "v" if present (e.g. v14.1.4 -> 14.1.4).
       - name: Resolve version from tag
@@ -92,7 +100,7 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
           VERSION: ${{ steps.vars.outputs.version }}
         run: |
-          node <<'NODE'
+          node --input-type=commonjs <<'NODE'
           const fs = require('fs');
           const repo = process.env.REPO;            // owner/name
           const tag = process.env.TAG;              // release tag
@@ -121,6 +129,10 @@ jobs:
             -x ".DS_Store" \
             -x "TESTING.md" \
             -x "TODO" \
+            -x "package.json" \
+            -x "package-lock.json" \
+            -x "node_modules/*" \
+            -x "test/*" \
             -x "*.zip"
 
       # Verify the artifact itself, not the tree it came from. A green job is not

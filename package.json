@@ -1,0 +1,9 @@
+{
+  "name": "quick-encounters",
+  "private": true,
+  "description": "Dev test tooling for Quick Encounters Foundry VTT module (excluded from release zip).",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

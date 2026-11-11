@@ -11,14 +11,15 @@ Reused as EncounterCompanionSheet
                 v10-v13 FormApplication support for this companion popup is dropped (v14-only).
 */
 
-const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
+const {
+    ApplicationV2 = class {},
+    HandlebarsApplicationMixin = (Base) => class extends Base {},
+} = globalThis.foundry?.applications?.api ?? {};
 
 export class QESheet extends HandlebarsApplicationMixin(ApplicationV2) {
     constructor(quickEncounter, options = {}) {
         super(options);             //ApplicationV2 takes only options; custom keys (title, qeJournalEntry, isFromCompendium) are preserved on this.options
         this.object = quickEncounter;
-        if (!game.user.isGM || !quickEncounter) {return;}
-        game.users.apps.push(this);
     }
 
     /** @override - the title (Journal Entry/Page name) is passed in via options */
@@ -106,7 +107,7 @@ export class QESheet extends HandlebarsApplicationMixin(ApplicationV2) {
         const suggested = this.options?.title ?? "";
         const groupName = await DialogV2.prompt({
             window: {title: game.i18n.localize("QE.NamedGroups.Save.TITLE")},
-            classes: ["dialog"],
+            classes: ["ose", "dialog"],
             position: { width: 380, height: "auto" },
             content: `<p>${game.i18n.localize("QE.NamedGroups.Save.PROMPT")}</p>`
                 + `<input type="text" name="groupName" value="${foundry.utils.escapeHTML?.(suggested) ?? ""}" autofocus>`,
@@ -189,13 +190,12 @@ export class QESheet extends HandlebarsApplicationMixin(ApplicationV2) {
                 if (eActor.dataPackName) {
                     //Compendium: for display just use the index (can only get name, id, index)
                     const pack = game.packs.get(eActor.dataPackName);
-                    //0.8.0a: Block on getting the name and image information, fortunately from the index
-                    const index = await pack.getIndex();
+                    const index = pack ? await pack.getIndex() : [];
                     //1.1.0e: In Foundry v10 may need to strip off prepended Compendium name
                     const strippedActorId = (combatant.actorId).split(".").pop();
                     const entry = index.find(e => e._id === strippedActorId);
-                    combatant.img = entry?.img || CONST.DEFAULT_TOKEN;
-                    combatant.actorName = entry?.name;
+                    combatant.img = entry?.img || globalThis.CONST?.DEFAULT_TOKEN;
+                    combatant.actorName = entry?.name ?? combatant.actorName;
                 } else {      //regular actor
                     const actor = game.actors.get(eActor.actorID);
                     //0.4.1: 5e specific: find XP for this number of this actor

@@ -1,6 +1,13 @@
 # RELEASE NOTES
 ## 14
 - Initial support for Foundry v14
+### 14.1.7
+- Restored Method 2 embedded `@UUID[Actor.<id>]`, Compendium Actor, and RollTable auto-detection in Foundry v14 ApplicationV2 journal pages (`onRenderJournalEntryPageSheetV14`), while suppressing duplicate QE injection on standalone page edit windows.
+- Rewrote `extractFromEmbedded` in 100% native DOM (null-safe, whitespace-tolerant multiplier detection, clean world/compendium IDs, multi-digit dice formulas like `1d10`/`1d12`/`1d20`) and added `extractFromRawText` fallback so closed room journals (e.g. `- **3x @UUID[Actor.<id>]{Name}**`) work seamlessly when dropped onto the canvas or run from Map Notes.
+- Fixed `computeTotalXP()` and `computeTotalXPFromTokens()` for OSE `monster` actors (`actor.type === "monster"`), preventing `TypeError` crashes when rendering room journal pages in Old-School Essentials.
+- Updated `run()` RollTable actor drawing for Foundry v14 `TableResult.documentUuid` (supporting both world and compendium Actor results).
+- Fixed V14 ApplicationV2 `JournalEntrySheet` lifecycle and header controls (`closeJournalEntrySheet` tutorial cleanup & companion popup teardown, `getHeaderControlsApplicationV2` "Show Quick Encounter" control, V14 `foundry.applications.instances` lookup, and `journalEntry.sheet.render({ force: true })`).
+- Fixed `EncounterNote.checkForQEAndCreateNote` async `JournalEntry` creation, Compendium `JournalEntryPage` import, and non-QE `JournalEntryPage` canvas drops (`entryId` + `pageId`); fixed `switchToMapNoteScene` polling await; fixed RollTable icon markup in `templates/qe-sheet.html`; standardized `DialogV2` `classes: ["ose", "dialog"]` and `deepClone`; removed legacy jQuery and `title` tooltip attributes on Token HUD.
 ### 14.1.6
 - Fixed button overflow in QESheet: wrapped bottom action buttons ("Run QE", "Run as Grouping", "Save as Group", "Add tokens/tiles", "Update") into a responsive flex layout with auto-height and padding so multi-line button labels never spill over button borders.
 - Fixed DialogV2 icon rendering in `EncounterNote.dialogPrompt`: passed Font Awesome class string (`"fa-solid fa-check"`) instead of HTML string.
