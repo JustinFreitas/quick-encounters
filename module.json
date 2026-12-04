@@ -9,8 +9,6 @@
     }
   ],
   "version": "14.1.7",
-  "minimumCoreVersion": "10",
-  "compatibleCoreVersion": "14",
   "compatibility": {
     "minimum": "10",
     "verified": "14"
