@@ -1,6 +1,8 @@
 # RELEASE NOTES
 ## 14
 - Initial support for Foundry v14
+### 14.1.8
+- Removed deprecated `minimumCoreVersion` and `compatibleCoreVersion` fields from `module.json` for Foundry v14 manifest cleanliness.
 ### 14.1.7
 - Restored Method 2 embedded `@UUID[Actor.<id>]`, Compendium Actor, and RollTable auto-detection in Foundry v14 ApplicationV2 journal pages (`onRenderJournalEntryPageSheetV14`), while suppressing duplicate QE injection on standalone page edit windows.
 - Rewrote `extractFromEmbedded` in 100% native DOM (null-safe, whitespace-tolerant multiplier detection, clean world/compendium IDs, multi-digit dice formulas like `1d10`/`1d12`/`1d20`) and added `extractFromRawText` fallback so closed room journals (e.g. `- **3x @UUID[Actor.<id>]{Name}**`) work seamlessly when dropped onto the canvas or run from Map Notes.
